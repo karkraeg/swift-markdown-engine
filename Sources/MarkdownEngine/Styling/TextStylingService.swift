@@ -39,7 +39,11 @@ struct TextStylingService {
         let paragraph = NSMutableParagraphStyle()
         paragraph.minimumLineHeight = ceil(defaultLineHeight * configuration.paragraph.lineSpacingMultiplier) + configuration.paragraph.lineHeightExtraSpacing
         paragraph.lineSpacing = 0
-        if configuration.paragraph.justified { paragraph.alignment = .justified }
+        if configuration.paragraph.justified {
+            paragraph.alignment = .justified
+            paragraph.hyphenationFactor = 1.0
+            paragraph.lineBreakStrategy = .standard
+        }
         let baseParagraphSpacing = ceil(defaultLineHeight * configuration.paragraph.spacingFactor)
         paragraph.paragraphSpacing = baseParagraphSpacing
         paragraph.paragraphSpacingBefore = 0
