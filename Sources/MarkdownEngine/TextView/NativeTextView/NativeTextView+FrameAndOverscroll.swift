@@ -482,22 +482,35 @@ extension NativeTextView {
     }
 
     /// Walk the view hierarchy above the inner scroll view to find the
-    /// enclosing (page-level) scroller and ask it to reveal the caret rect.
+    /// enclosing (page-level) scroller and ask it to reveal the caret's line.
     /// Used in `.fitsContent` where the inner scroll view cannot scroll.
     private func propagateCaretRevealToEnclosingScroller(range: NSRange) {
         guard let innerScrollView = enclosingScrollView,
               let tlm = textLayoutManager,
-              let start = tlm.textContentManager?.location(
-                  tlm.documentRange.location, offsetBy: range.location
-              ) else { return }
-        // Compute the caret rect in window coordinates so we can convert it
-        // into whichever enclosing scroller we find.
-        var caretRect: CGRect?
+              let contentManager = tlm.textContentManager else { return }
+        let docLength = (self.string as NSString).length
+        let clampedOffset = min(range.location, docLength)
+        let fallbackOffset = min(range.location, max(0, docLength - 1))
+        guard let start = contentManager.location(contentManager.documentRange.location, offsetBy: fallbackOffset) else { return }
+
+        // Ensure layout for the caret's fragment, then pick the caret's own line
+        // segment (NOT the whole paragraph's layoutFragmentFrame, which jumps the
+        // outer scroll view on every keystroke in a tall paragraph).
+        var fallbackRect: CGRect?
         tlm.enumerateTextLayoutFragments(from: start, options: [.ensuresLayout]) { fragment in
-            caretRect = fragment.layoutFragmentFrame
+            fallbackRect = fragment.layoutFragmentFrame
             return false
         }
-        guard let rect = caretRect else { return }
+        var caretRect: CGRect?
+        for segOffset in [clampedOffset, fallbackOffset] {
+            guard let segLoc = contentManager.location(contentManager.documentRange.location, offsetBy: segOffset) else { continue }
+            tlm.enumerateTextSegments(in: NSTextRange(location: segLoc), type: .standard, options: []) { _, segFrame, _, _ in
+                if segFrame.height > 0 { caretRect = segFrame }
+                return false
+            }
+            if caretRect != nil { break }
+        }
+        guard let rect = caretRect ?? fallbackRect else { return }
         // To window space, so we can convert into any ancestor we find.
         let rectInWindow = convert(rect, to: nil)
         // Walk up past the inner scroll view looking for a parent NSScrollView.
@@ -506,7 +519,12 @@ extension NativeTextView {
             if let outerScrollView = v as? NSScrollView, outerScrollView !== innerScrollView {
                 guard let outerDocView = outerScrollView.documentView else { return }
                 let rectInOuter = outerDocView.convert(rectInWindow, from: nil)
-                outerDocView.scrollToVisible(rectInOuter)
+                let visible = outerScrollView.documentVisibleRect
+                // Already visible: do not disturb the outer scroll position while typing.
+                if rectInOuter.minY >= visible.minY && rectInOuter.maxY <= visible.maxY {
+                    return
+                }
+                outerDocView.scrollToVisible(rectInOuter.insetBy(dx: 0, dy: -24))
                 return
             }
             view = v.superview
