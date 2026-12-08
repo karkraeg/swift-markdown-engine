@@ -40,19 +40,6 @@ extension NativeTextViewCoordinator {
         return manager
     }
 
-    /// Drops `documentId`'s undo stack when its switch-away snapshot no longer
-    /// matches the text now being loaded (the file was rewritten while switched
-    /// away). AppKit's range-based text undo would otherwise corrupt the reloaded
-    /// content. Returns `true` if a stack was cleared.
-    @discardableResult
-    func invalidateUndoIfContentDiverged(for documentId: String, incomingText: String) -> Bool {
-        guard let snapshot = undoContentSnapshots[documentId], snapshot != incomingText else {
-            return false
-        }
-        undoManagers[documentId]?.removeAllActions()
-        return true
-    }
-
     /// Force base typingAttributes on every change so AppKit's auto-inheritance
     /// can't bleed a heading paragraphStyle into the trailing extra-line
     /// fragment's metrics.
@@ -92,7 +79,9 @@ extension NativeTextViewCoordinator {
             guard !tv.hasMarkedText() else { return }
             if tv.string != lastSyncedText {
                 let rawText = tv.string
+                let target = documentId
                 DispatchQueue.main.async {
+                    guard self.bindingFollows(target) else { return }
                     self.lastSyncedText = rawText
                     self.text = rawText
                 }
@@ -102,12 +91,15 @@ extension NativeTextViewCoordinator {
                 bottomTextView.recalcOverscroll(for: scrollView, debugTag: "textDidChange")
                 (scrollView as? ClampedScrollView)?.clampToInsets()
             }
-            if let completedTextMutation {
+            if let completedTextMutation, bindingFollows(documentId) {
                 onTextMutation?(completedTextMutation)
             }
             return
         }
-        let wtActive = isWritingToolsActive
+        // A session holds the text only while Writing Tools work in it. One whose
+        // panel result has landed lingers with nothing to hold: that is editing.
+        let wtSession = isWritingToolsActive
+        let wtActive = wtSession && !writingToolsEditIsFinal(tv)
         if wtActive, wtDetectedMode == .unknown {
             let firstEditLen = tv.textStorage?.editedRange.length ?? 0
             if let sel = wtInitialSelectionRange, sel.length > 0 {
@@ -116,6 +108,10 @@ extension NativeTextViewCoordinator {
             } else {
                 wtDetectedMode = .rewrite
             }
+        }
+        if wtSession, !wtActive {
+            convertWritingToolsLists(tv, editedRange: pendingEditedRange ?? tv.textStorage?.editedRange)
+            syncBindingDuringWritingTools(tv)
         }
         if wtActive && wtDetectedMode == .proofread { return }
 
@@ -164,7 +160,7 @@ extension NativeTextViewCoordinator {
             parseGeneration &+= 1
         }
 
-        if !wtActive {
+        if !wtSession {
             let storageState = PerfTrace.measure("wiki") {
                 WikiLinkService.updatedStorageState(
                     displayText: docString,
@@ -196,7 +192,9 @@ extension NativeTextViewCoordinator {
             }
 #endif
             if storageState.storage != self.lastSyncedText {
+                let target = documentId
                 DispatchQueue.main.async {
+                    guard self.bindingFollows(target) else { return }
                     self.lastSyncedText = storageState.storage
                     self.text = storageState.storage
                 }
@@ -373,7 +371,7 @@ extension NativeTextViewCoordinator {
             }
         }
         previousActiveTokenIndices = activeTokenIndices
-        if let completedTextMutation {
+        if let completedTextMutation, bindingFollows(documentId) {
             onTextMutation?(completedTextMutation)
         }
         PerfTrace.end()
@@ -383,7 +381,7 @@ extension NativeTextViewCoordinator {
         guard let tv = notification.object as? NSTextView else { return }
         // Raw mode: plain source — no reveal, snap-back, or inline previews.
         if configuration.rawSourceMode { return }
-        if isWritingToolsActive { return }
+        if isWritingToolsActive, !writingToolsEditIsFinal(tv) { return }
         PerfTrace.checkpoint("selIn")
         defer { PerfTrace.checkpoint("selOut") }
         // Assigning `textView.string` during a document rebuild re-enters here
@@ -644,12 +642,12 @@ extension NativeTextViewCoordinator {
             guard case .imageEmbed = inlineContext else { return false }
             return true
         }()
-        // Preview must only trigger inside the `![[…]]` content area
+        // Preview must only trigger inside the `![[…]]` NAME: past its first `|` the
+        // reader is typing a size, and a list of images over the one being sized is noise.
         let isInsideImageEmbedContent: Bool = {
             guard case .imageEmbed(let token) = inlineContext else { return false }
-            let start = token.range.location + 3
-            let end = NSMaxRange(token.range) - 2
-            return selLocation >= start && selLocation <= end
+            return Self.imageEmbedNameRange(of: token, in: nsText)
+                .map { selLocation >= $0.location && selLocation <= NSMaxRange($0) } ?? false
         }()
 
         let isTyping = currentEventType == .keyDown
@@ -658,17 +656,14 @@ extension NativeTextViewCoordinator {
         if let inlineContext {
             let openingMarkerLength = inlineContext.selectionKind == .imageEmbed ? 3 : 2
             let displayRange = selectionDisplayRange(for: inlineContext.token, openingMarkerLength: openingMarkerLength)
-            // Image embeds: rebuild the placeholder as the STORAGE form (`![[Name|uuid|width]]`) so
-            // NodeLinkPreview's ImageEmbedReference.parse can recover the width on re-pick. The width
-            // no longer lives in the editor text — it sits in the `.wikiLinkID` side-channel.
+            // Image embeds: hand the picker the STORAGE form (`![[Name|uuid|width]]`), id
+            // included, so a re-pick keeps the size.
             let placeholder: String
             if case .imageEmbed(let token) = inlineContext {
-                let embedName = nsText.substring(with: token.contentRange)
-                if let suffix = wikiLinkID(for: token.range), !suffix.isEmpty {
-                    placeholder = "![[\(embedName)|\(suffix)]]"
-                } else {
-                    placeholder = "![[\(embedName)]]"
-                }
+                placeholder = WikiLinkService.imageStorageFragment(
+                    content: nsText.substring(with: token.contentRange),
+                    id: wikiLinkID(for: token.range)
+                )
             } else {
                 placeholder = nsText.substring(with: displayRange)
             }
@@ -696,6 +691,18 @@ extension NativeTextViewCoordinator {
                 }
             }
         }
+
+        // Directive autocomplete: a separate detector, because while you type
+        // `@ico` there is no directive in the AST yet for a token-based path
+        // to find. A wiki-link/image-embed context already claims this caret
+        // this pass — e.g. a marker inside an unclosed `[[…]]` — so it wins;
+        // both contexts feeding the same key-routing handler with nothing to
+        // tell them apart would leave an embedder with two real pickers
+        // unable to route ↑/↓/↵ to the right one.
+        updateDirectiveCompletion(
+            tv, text: nsText, codeTokens: codeTokens, isTyping: isTyping,
+            suppressed: inlineSelectionState != nil
+        )
 
         DispatchQueue.main.async {
             self.isWikiLinkActive = inlineSelectionState?.kind == .wikiLink
@@ -817,10 +824,16 @@ extension NativeTextViewCoordinator {
     }
 
     public func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        // Before this edit lands on the stack.
+        validateUndoBaseline(textView)
         // ONE bridge of the pre-edit text — every `textView.string` read is an
         // O(doc) copy of the mutable backing store; this function used to take
         // four of them per keystroke.
         let preText = textView.string
+        // Writing Tools' own edits go in as they come; once the session holds nothing
+        // (a panel result landed), the user's keystrokes get smart input again.
+        let writingToolsOwnsEdit = isWritingToolsActive
+            && !(writingToolsEditIsFinal(textView) && NSApplication.shared.currentEvent?.type == .keyDown)
         let preNS = preText as NSString
         // Open the keystroke's PERF frame HERE: the pre-edit parse and the
         // smart-input interceptors below used to run before the frame existed
@@ -835,7 +848,7 @@ extension NativeTextViewCoordinator {
             || affectedCharRange.location + affectedCharRange.length > preNS.length
         let isUndoRedo = textView.undoManager?.isUndoing == true
             || textView.undoManager?.isRedoing == true
-        let interactive = !isProgrammaticEdit && !isWritingToolsActive
+        let interactive = !isProgrammaticEdit && !writingToolsOwnsEdit
             && !configuration.rawSourceMode && !outOfBounds && !isUndoRedo
         let preEditParsed = interactive
             ? PerfTrace.measure("preParse") { parsedDocument(for: preText) }
@@ -844,7 +857,7 @@ extension NativeTextViewCoordinator {
         parseGeneration &+= 1
         // Refresh the descriptor for EVERY proposed edit — including programmatic
         // ones. A smart-input interceptor that suppresses a keystroke and performs
-        // a different edit (auto-pair, "->"→"→", Tab indent, list-exit, $$-wrap)
+        // a different edit (auto-pair, "->"→"→", "<-"→"←", Tab indent, list-exit, $$-wrap)
         // would otherwise leave the suppressed edit's descriptor behind, and the
         // wiki splice in textDidChange would corrupt the storage form from it.
         pendingEditedRange = NSRange(location: affectedCharRange.location, length: replacementString?.utf16.count ?? 0)
@@ -886,7 +899,7 @@ extension NativeTextViewCoordinator {
             pendingListStructureEdit = true
         }
         if isProgrammaticEdit { return true }
-        if isWritingToolsActive { return true }
+        if writingToolsOwnsEdit { return true }
         // Raw mode: plain-text editing — no smart Markdown input.
         if configuration.rawSourceMode { return true }
         if outOfBounds {
@@ -946,9 +959,10 @@ extension NativeTextViewCoordinator {
         if commandSelector == #selector(NSResponder.insertBacktab(_:)) {
             return handleBacktab(textView)
         }
-        // While an inline [[…]] / ![[…]] preview is open, route ↑/↓/Enter/Esc to the embedder's
-        // autocomplete list (it returns true to consume the key; false → normal editor handling).
-        if (isWikiLinkActive || isImageEmbedActive), let handler = onInlinePreviewKey {
+        // While an inline [[…]] / ![[…]] preview OR a directive picker is open,
+        // route ↑/↓/Enter/Esc to the embedder's autocomplete list (it returns
+        // true to consume the key; false → normal editor handling).
+        if (isWikiLinkActive || isImageEmbedActive || isDirectiveCompletionActive), let handler = onInlinePreviewKey {
             let key: InlinePreviewKey?
             switch commandSelector {
             case #selector(NSResponder.moveUp(_:)): key = .moveUp
@@ -958,6 +972,10 @@ extension NativeTextViewCoordinator {
             default: key = nil
             }
             if let key, handler(key) { return true }
+        }
+        if let nativeTextView = textView as? NativeTextView,
+           nativeTextView.startLineMoveFromHangingCaret(commandSelector) {
+            return true
         }
         return false
     }

@@ -8,9 +8,117 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `InlineSyntax.allowsLoneCloseCharacter` — lets an extension span contain a lone
-  occurrence of the close delimiter's first character (`{~~old~>new~~}`,
-  `{--Test-Kompendium--}`). Off by default: `==a=b==` still stays literal.
+- `ImageEmbedStyle.resizeHandle` (`ImageResizeHandleStyle`) puts a grip on the open image's bottom-right corner and a line round the image. Dragging it writes the width into the text as `![[Name|300]]`, live, in steps of `step` points and as one undo step ("Resize Image"). At the column's edge the width comes out again (an image narrower than the column gets the column's width instead), and a double-click takes it out. Off by default. With a handle the widest image stops short of the column by the grip's overhang (`diameter / 2 + lineWidth`), so the grip stays on the corner at full width: the text view clips at the column.
+
+### Changed
+- An image embed's size shows in its display form: `![[Name|<id>|300]]` displays as `![[Name|300]]`, only the id hidden, as a link's is. The size used to be hidden with the id, so the width an image was drawn at could neither be seen nor edited in the text. Storage still writes the id right after the name.
+
+### Fixed
+- A size typed into an image embed stays when the caret leaves it. The name sync took `Photo|300` for a drifted name and wrote `Photo` back; it now corrects only the name, up to the first `|`. An embed stored as `![[Name|300|<id>]]` (where a typed size used to land) finds its target again and is written back as `![[Name|<id>|300]]`.
+- The `![[` picker opens only while the caret is in the name, not while a size is typed after it.
+- Over a fenced code block the pointer is the system I-beam again. With `cursorFollowsSpanInk` on, any run with a background and an ink of its own got the recolored I-beam, and every syntax-colored code token has both (the highlighter's background, the token's color), so the I-beam was redrawn in token colors and looked see-through. Only an extension's own content gets it now, recognised by the exact ink and block its `contentAttributes` paint. That also brings it to a block painted with `.markdownBlockBackground` (an inverted `==highlight==`), which the old test did not see, so the system I-beam disappeared into the block there.
+- A click just beside a closed link's words puts the caret outside the link, as a click on its outer edge does: after `)` or `]]` on the right, before `[` or `[[` on the left. The link's syntax stays in the text, drawn near zero width beside its words, and a click there used to park the caret somewhere inside it (in the URL, say) with no link click reported, so the link opened with the caret in its URL. A link that is already open keeps the caret where the click put it.
+- An editor taken off screen is freed, with its text and its layout (#227). NotificationCenter kept every editor ever shown alive: the two observers that follow the viewport's size and scroll were never removed, and they held the scroll view, the text view and the coordinator. Finder's Quick Look preview builds an editor for every Markdown file it shows, in a process it keeps running, so the memory piled up file after file (7.5 GB reported). A parked editor (`parkingKey`) keeps its observers until it is let go.
+- Rendered tables no longer pile up in memory (#227). A table's image keeps its bitmap once it has been drawn, about 8 MB for a table that fills a 700 pt column, and the cache of those images was bounded only by count (2048), so a process that outlives its editors, as Quick Look's does, kept every table it had shown. The cache now holds at most 64 MB of them. A wide table also gets its image only once it comes within a screen of the viewport: its scrolling view used to turn every wide table in the document into a bitmap at mount, on screen or not.
+- `MarkdownEngineLatex` holds SwiftMath at 1.7.x. SwiftMath 1.8.0 (2 December) breaks a formula into lines at its label's current width, and the bridge typesets before it gives the label a size, so a package resolved fresh got 1.8.0 and an inline formula came out at the size of the block one (seen on macOS 15). Moving to 1.8 is a change of its own.
+
+## [0.16.0] - 2026-11-15
+
+### Added
+- `NativeTextViewWrapper(parkingKey:)` keeps the editor when the embedder removes it from the hierarchy (routing to another screen) and hands the same text view, undo stacks and scroll position to the next editor created with that key, whatever document it opens. AppKit's undo actions belong to the text view instance, so this is what keeps ⌘Z across a route away and back. One editor per key; the text and link bindings are reconnected to the new view. Off by default.
+- `NativeTextViewWrapper.fileDrop` (`EditorFileDrop`) takes files dragged onto the text. Per drop the embedder decides: insert Markdown where the files land (AppKit's insertion point shows while dragging, and the text lands on lines of its own as one undo step), hand the files off to itself, or refuse. Over an image, a formula or a table the drop goes above or below all of it, by the half the pointer is in, so its source is never cut, however many lines it spans. A file still to be written (a promise from Photos, Mail or a browser, or a browser's bare image data, named after its address) is written to a temporary folder on drop and goes the same way. Over the margins beside the column and over the header band the drag goes to the text too; the header's own views never take it (an editing title's field editor typed a dropped file's path into it). Links go in as `[[Name]]` with their id beside the text (in raw source mode as stored, id and all). Without it the text view keeps AppKit's own drag handling.
+
+### Changed
+- The extension and directive seams' syntax types (`InlineSyntax`, `BlockSyntax`, `DirectiveSyntax` and its values) and `MarkdownToken`'s attribute keys are in their own files, apart from styling (#208). No API or behaviour change.
+
+### Fixed
+- An image pasted with ⌘V goes in as `![[Name]]` with its id beside the text, like a link inserted any other way; with its source showing, the `|<id>` used to show.
+- Copied links keep their ids: a copy carries the text as stored (`[[Name|id]]`) in the private flavor, and our paste puts it back in its display form with the id on `.wikiLinkID`. Copied links used to come back name-only (`[[Name]]`) and broke on the next rename. Other apps still get the text as shown.
+- A space typed at the right edge of a wrapped line shows where the next character will go: the caret is drawn at the start of the next line, or of the new line below a paragraph's last line, and ↑ ↓ ⌘← ⌘→ start from there. TextKit clamped it to the margin, where the clipped text view cut it off, so the space looked like it did nothing.
+- Switching to a document with the same text as the open one (two empty notes) completes. The editor kept the old `documentId` for the rest of its life: a scrolling header snapped instead of animating on every height change, and undo filed the new document's edits under the old one.
+- VoiceOver no longer scrolls the text about 75 pt each time its cursor lands on it. The text view now reports only its visible part as its accessibility frame; an element taller than the viewport was scrolled until its top sat near the scroll area's top, past the header band.
+- While dragging onto the text, the insertion point follows the pointer. AppKit draws it with the caret's own indicator, which the caret workarounds placed by the selection: with the caret on an empty last line, it stayed on that line.
+- An image whose source is showing stays on screen while scrolling when it ends the document. TextKit drops the paragraph spacing after the last paragraph, where the image is drawn, so its fragment's frame covered the source line alone and the image vanished with the line.
+- Selected text on an opaque `.markdownBlockBackground` fill keeps its own colour. AppKit turns selected glyphs white in Dark Mode, but the fill is painted over the selection highlight, so black ink on a white block (an inverted `==highlight==`) went white on white. A translucent fill lets the highlight through and keeps AppKit's colour.
+- A Writing Tools result taken from its panel (Summary, Key Points, List, Table: Replace) reaches the binding as soon as it lands. The editor held it for the end of the session, which AppKit does not report while the panel's session lingers: the text showed but was never saved, and switching documents dropped it along with anything typed after it.
+- A Key Points or List result from the Writing Tools panel arrives as Markdown list items (`- `, or `1. ` for a numbered list, a tab per level). Writing Tools hand lists over as `NSParagraphStyle.textLists`, which hold no characters, and the styler replaced the paragraph style, so the bullets vanished and the note had no list. The conversion is its own undo step.
+- After a Writing Tools panel result, Return continues lists again and the cursor reveals syntax again. AppKit keeps the panel's session open, and the editor treated every keystroke as a Writing Tools edit until the next document switch.
+- ⌘Z works again after switching a tab to another file and back. Undo stacks were pruned with `retainedScrollDocumentIds`, the embedder's open documents, and a file whose tab switches away is no longer among them. They are now kept for the ten most recently shown documents, whatever the tabs hold.
+- ⌘Z survives a document switch whose text arrives one update after its `documentId` (Nodes loads the file after the switch). Since a switch completes on its first update, the rewritten-while-away check compared the document's snapshot with the outgoing document's text and cleared its undo stack on every switch back. The check now waits for the document's own text.
+- A parked editor (`parkingKey`) takes the keyboard back when it returns, if it had it when it was removed and no other text is being typed into by then (a SwiftUI screen that took focus leaves it on the hosting view when it goes, so "the window holds it" is not the test). Removal hands the keyboard to the window, so ⌘Z right after the way back went to the window's own undo manager and did nothing until a click into the text.
+- A document comes back where the reader was when the document shown before it is shorter. A switch whose text arrives one update after its `documentId` (Nodes) ran the scroll restore on the first update, against the outgoing document's text: clamped to that document's height, it then counted as tried and nothing was armed when the document itself arrived. That update no longer counts as the document's chance; a restore kept this way is dropped after a second, so it cannot fire later.
+- The selection comes back with its document. Replacing the text leaves the caret at the end, so after a switch away and back (or a removal with `parkingKey`) the next keystroke landed at the end of the document and scrolled there. The selection is now kept when a document is left and put back when the same text is shown again; a document rewritten meanwhile gets none. It is set inside the rebuild, so no link preview opens and nothing snaps back.
+- Coming back from a removal (`parkingKey`) onto the document that was parked puts the reader back where they were. A parked editor's return is not a switch, so the scroll restore was never armed and the remount's empty first update left the view at the top.
+- ⌘Z survives coming back from a removal (`parkingKey`) straight onto a document left earlier. The remounted editor's first update carries that document's id with the embedder's still-empty buffer, and the switch's rewritten-while-away check took the empty buffer for a rewrite and cleared the stack. The switch no longer judges staleness at all; the check below, at the moment the stack is used, is the only one.
+- ⌘Z never replays a stack over text replaced from outside since it was recorded (a reload from the binding, a file rewritten while switched away or parked). The text it was recorded on is kept at the replacement and checked before the stack is used again: ⌘Z, ⇧⌘Z or the next edit. A mismatch clears the stack instead of corrupting the text.
+
+## [0.15.0] - 2026-10-22
+
+### Added
+- `NativeTextViewWrapper.isFocused` provides optional two-way first-responder
+  coordination for embedders without changing AppKit-owned focus by default.
+- `CodeBlockButton(onHover:)` reports the pointer over the copy button, so an
+  embedder can route it into `isCursorExcluded` and show the arrow there
+  instead of the text view's I-beam.
+- `HighlightJSBridge` lexes the code highlight.js leaves unscoped — in
+  Python every name, call and operator — the way CodeMirror's modes do:
+  `identifier`, `title.function.invoke`, `property`, `operator` and
+  `punctuation`, in 23 code languages with no per-language rules. Markup,
+  data and shells are left alone, and lexing runs after detection, so
+  `highlightAuto` picks the same language as before. Themes colour the new
+  scopes like any other (the GitHub themes leave names and punctuation at
+  the foreground colour).
+
+### Changed
+- **Breaking:** `MarkdownEngineCodeBlocks` no longer depends on
+  HighlighterSwift. `HighlighterSwiftBridge` is replaced by
+  `HighlightJSBridge`, which runs the same highlight.js 11.11.1 build
+  (bundled, all 192 languages) and colours its token tree from a
+  `CodeHighlightTheme` — a Swift colour per highlight.js scope — instead
+  of a CSS theme. HighlighterSwift's CSS parser dropped compound
+  selectors, so a nested scope took its parent's colour: function names
+  (`title.function`) coloured as `title`, `self`/`this`
+  (`variable.language`) as `variable`. Theme names become
+  `CodeHighlightTheme` values, and the default is now
+  `.githubLight`/`.githubDark` (was atom-one).
+- A fenced block's language is the info string's first word
+  (```` ```python title="x.py" ````), and a half-typed or mislabelled
+  block still highlights (highlight.js's `ignoreIllegals`).
+- Writing Tools use the inline experience again (`writingToolsBehavior =
+  .complete`, was `.limited`): a rewrite or proofread morphs in place instead of
+  landing in the popover. Code, formulas, links, embeds and tables are excluded
+  from rewrites and proofreading. On macOS 27 four AppKit bugs in that experience are
+  worked around in `NativeTextView`, so the rewritten paragraphs no longer go
+  missing and nothing below the edit (text, lists, quotes, code blocks, rules,
+  tables) shows twice while it slides into place, and stepping through a
+  proofread to a suggestion that was off screen puts its explanation under the
+  word instead of beside the text view. Stepping through a proofread no longer
+  crashes ("suggestion … already been invalidated by previous edits") or moves
+  suggestions onto other characters: UIFoundation's edit tracker miscounts when
+  a suggestion is re-applied, in a plain NSTextView too, and the engine replaces
+  that one step (`WritingToolsEditTrackerFix`). Switching documents while
+  Writing Tools are streaming waits for them to settle instead of crashing
+  AppKit, and drops the session's result instead of writing it into the next
+  document. Known: on 15.1–26 the text below a mid-document rewrite still dims
+  for the animation, because AppKit's older path wants the text view directly
+  inside the clip view.
+- The text view always sits at its container's origin (#205): the header band
+  and the reading column's offset are the container's bounds origin, so on
+  macOS 27 a grammar suggestion no longer jumps up and to the left when the
+  layout changes during its animation. Embedders that read
+  `textView.frame.origin` for its on-screen position should convert with
+  `convert(_:to:)` instead.
+
+### Fixed
+- Switching documents drops AppKit's blue autocorrection underline; it stood over the incoming document, and its range moved into the new text.
+- A configured bottom safe-area inset (`safeAreaInsets.bottom`) survives `recalcOverscroll`; it was reset to 0 on every pass, so the gap left for a control above the editor went missing.
+- Smart paste keeps tables, lists and headings that arrive wrapped in elements the converter doesn't know (Gemini's `<response-element>`/`<table-block>` web components, `<section>`, a Google Docs `<b>` wrapper); they used to collapse into one line of text.
+- Writing Tools on macOS 27: switching documents while a proofread's suggestions show, or pressing ⌘Z during a rewrite, no longer crashes when the session ends. AppKit's own end replayed the session's ranges over the next document or the undone text; the engine now ends the session at the switch and at the undo. Until then the next document also took no updates.
+- After a proofread the next keystroke reports its `onTextMutation` again.
+
+## [0.14.0] - 2026-10-04
+
+### Added
 - `SpellCheckingPolicy.automaticQuoteSubstitution` (default `true`, unchanged behavior) lets embedders editing raw Markdown/LaTeX source keep straight `'` and `"`; smart quotes were forced on at creation and re-enabled on every caret move out of a code/LaTeX/link span. The Smart Quotes menu toggle is now captured like the spelling toggles.
 - **Directive glyph presentation**: a self-contained call (`@marker`,
   `@glyph(star.fill)`) collapses its source behind an SF Symbol, replacement
@@ -20,8 +128,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selection, find, copy, and undo still see it. `Demo/` gains `@icon`, `@flag`,
   `@emoji`, and `@pagebreak` as embedder-side directives — anything carrying
   curated data or document policy is an app concern, not an engine primitive.
+- **Directive autocomplete** for both directive names and argument values,
+  riding the existing inline-preview seam (`onDirectiveCompletion`,
+  `pendingDirectiveCompletion`); the engine detects the trigger, ranks the
+  candidates from the registry and from the directive's own
+  `valueCompletions`, routes ↑/↓/↵/Esc, and ships no picker UI. The default
+  `valueCompletions` already answers anything the declared schema can — closed
+  keyword sets and booleans — so a directive implements it only when its domain
+  is dynamic or too large to declare.
 
 ### Fixed
+- Nested lists keep their levels both ways: copied out as nested HTML/RTF
+  instead of one flat list, and read back from WebKit's sibling-sublist shape
+  (Mail, Notes) instead of dropping its items. Task boxes render with the list
+  helpers turned off.
+- A trackpad held against the top or bottom of the editor no longer flickers.
+  AppKit applies a scroll on the next display refresh, after `scrollWheel(with:)`
+  has returned, so the clamp there only ever corrected the PREVIOUS event — with
+  the rubber band allowed, every refresh committed a fresh overshoot (12–24pt)
+  and every event pulled it back. `ClampedScrollView` now disables vertical
+  elasticity; the document view is already sized to the real content height, so
+  AppKit stops exactly at the edge and the clamp is a backstop again.
 - A programmatic content swap — a document switch, or the SwiftUI `text` binding
   changing from outside the editor — left the code-block selection pass reading
   the PREVIOUS document's ranges: only the typing and caret paths refreshed that

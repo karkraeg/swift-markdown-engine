@@ -13,14 +13,21 @@
 
 
 
-<video src="https://github.com/user-attachments/assets/b61ed622-0e9a-4e91-9de5-9cd6c53752e5"
-       autoplay loop muted playsinline
-       width="100%">
-</video>
 
+A native AppKit Markdown editor for macOS, built on TextKit 2 and bridged to SwiftUI. Live styling, wiki-link support, fenced code blocks with syntax highlighting, LaTeX rendering, embedded images, and GitHub-style task checkboxes.
 
-A native AppKit Markdown editor for macOS, built on TextKit 2 and bridged to SwiftUI. It is the editor inside **[Nodes](https://apps.apple.com/app/apple-store/id6745401961?pt=127809373&ct=github&mt=8)**, a macOS notes app. Live styling, wiki-link support, fenced code blocks with syntax highlighting, LaTeX rendering, embedded images, and GitHub-style task
-checkboxes.
+## Who makes it
+
+<a href="https://nodes-web.com">
+  <img align="right" width="96" alt="Nodes" src="media/nodes-app-icon.png" />
+</a>
+
+MarkdownEngine is the editor inside **[Nodes](https://nodes-web.com)**, a macOS app for writing, linking and exploring notes, made by a small team in Munich and Zurich. This is not a side project we open-sourced and walked away from — it is the editor our own users type in every day, and every fix here ships in a real app first.
+
+<a href="https://apps.apple.com/app/apple-store/id6745401961?pt=127809373&ct=github&mt=8"><img alt="Nodes on the Mac App Store" src="https://img.shields.io/badge/Nodes-Mac%20App%20Store-2B2828" /></a>
+<a href="https://www.instagram.com/nodes.app"><img alt="@nodes.app on Instagram" src="https://img.shields.io/badge/Instagram-%40nodes.app-E4405F?logo=instagram&logoColor=white" /></a>
+
+We share what we are building day to day on Instagram. If the engine is useful to you, telling someone about it is all we would ask for.
 
 ## Features
 
@@ -28,7 +35,8 @@ checkboxes.
 - **Wiki-style linking** with two-form storage / display roundtripping
   (`[[Name|<id>]]` ↔ `[[Name]]`)
 - **Image embeds** — both `![[Name]]` (Obsidian-style, embedder supplies the                           
-  bytes) and standard Markdown `![alt](url)`
+  bytes, sized in the text with `![[Name|300]]` or by an optional corner
+  handle) and standard Markdown `![alt](url)`
 - **LaTeX** — both block (`$$ … $$`) and inline (`$…$`), embedder supplies
   the renderer
 - **Code blocks** with embedder-supplied syntax highlighting and overlayable
@@ -38,7 +46,7 @@ checkboxes.
 - **Scroll-away header** — host your own SwiftUI view above the document;
   it scrolls with the content and collapses to a pinned top row
 - **TextKit 2** layout for accurate, modern text rendering
-- **Writing Tools** integration on macOS 15.1+
+- **Writing Tools** integration on macOS 15.1+, inline
 - **Comfortable bottom overscroll** so the caret never pins to the viewport
   edge while typing
 - **Drag-select autoscroll boost** for long documents
@@ -69,7 +77,7 @@ The package ships three library products — add only what you need:
 | Product | Use when |
 |---|---|
 | `MarkdownEngine` | You want the editor only. Zero external dependencies. |
-| `MarkdownEngineCodeBlocks` | You want the full visual code-block experience — background fill, monospace font, and syntax highlighting — without writing your own bridge. Pulls in [HighlighterSwift](https://github.com/smittytone/HighlighterSwift) transitively. See [Customization → Code Blocks](#code-blocks). |
+| `MarkdownEngineCodeBlocks` | You want the full visual code-block experience — background fill, monospace font, and syntax highlighting — without writing your own bridge. Bundles [highlight.js](https://highlightjs.org) (192 languages); no package dependencies. See [Customization → Code Blocks](#code-blocks). |
 | `MarkdownEngineLatex` | You want LaTeX formula rendering without writing your own bridge. Pulls in [SwiftMath](https://github.com/mgriebling/SwiftMath) transitively. See [Customization → LaTeX Rendering](#latex-rendering). |
 
 ## Quick Start
@@ -105,7 +113,7 @@ a no-op default so you only implement what you actually need:
 |---|---|---|
 | `WikiLinkResolver` | Resolve a `[[Name]]` to a stable opaque id | (your data model) |
 | `EmbeddedImageProvider` | Look up an `NSImage` for `![[Name]]` | (your asset store) |
-| `SyntaxHighlighter` | Highlight code blocks for a given language | **`HighlighterSwiftBridge`** ([recommended](#code-blocks)) — built on [HighlighterSwift](https://github.com/smittytone/HighlighterSwift) |
+| `SyntaxHighlighter` | Highlight code blocks for a given language | **`HighlightJSBridge`** ([recommended](#code-blocks)) — runs a bundled [highlight.js](https://highlightjs.org) |
 | `LatexRenderer` | Render a LaTeX string to an `NSImage` | **`SwiftMathBridge`** ([recommended](#latex-rendering)) — built on [SwiftMath](https://github.com/mgriebling/SwiftMath) |
 
 Implement what you need and pass it through `MarkdownEditorServices`:
@@ -128,25 +136,34 @@ Each protocol and its no-op default are documented in DocC.
 ### Code Blocks
 
 **Recommended path: depend on the `MarkdownEngineCodeBlocks` product
-and use the bundled `HighlighterSwiftBridge`.** Rolling your own
+and use the bundled `HighlightJSBridge`.** Rolling your own
 `SyntaxHighlighter` has subtle footguns the bridge already handles —
-line-height metrics across light/dark themes, appearance-change
-observation, layout-pass timing, font name extraction from the theme,
-and CSS-theme-derived background colors. Use the bundle unless you
-specifically need a non-HighlighterSwift library.
+appearance-change observation, caching, colours that land on exactly
+the characters highlight.js scoped (UTF-16 offsets, no HTML entities),
+and nested scopes (`title.function` is not `title`). Use the bundle
+unless you specifically need a different highlighting library.
 
 ```swift
 import MarkdownEngineCodeBlocks
 
 var configuration = MarkdownEditorConfiguration.default
 configuration.services = MarkdownEditorServices(
-    syntaxHighlighter: HighlighterSwiftBridge()
+    syntaxHighlighter: HighlightJSBridge()
 )
 ```
 
-The bridge auto-switches between `atom-one-light` and `atom-one-dark`
-with system appearance. Different theme names or a pinned single theme
-are configurable via init params — see DocC.
+The bridge colours with `CodeHighlightTheme.githubLight` and
+`.githubDark` (highlight.js's GitHub themes) and switches with the
+appearance. A `CodeHighlightTheme` is a colour per highlight.js scope
+name, so your own palette is a dictionary, not a CSS file; a pinned
+single theme is an init param — see DocC. In code languages the bridge
+also scopes what highlight.js leaves plain — names (`identifier`), calls,
+members (`property`), operators and punctuation — so a theme can colour
+every name the way CodeMirror-based editors do.
+
+highlight.js is BSD-3-Clause: its licence ships in the product's
+resource bundle (`highlight.js-LICENSE.txt`), and an app distributing a
+binary should reproduce it in its acknowledgements.
 
 Need a different highlighter library entirely? Implement
 `SyntaxHighlighter` yourself (see [Service Protocols](#service-protocols)
@@ -346,8 +363,26 @@ leaves the whole construct literal rather than producing a directive around it:
 Constructs claimed in the same pass or later (`$…$`, links, emphasis, nesting)
 work inside a body.
 
-The engine ships the seam, not a picker: there is no completion UI for
-directive names or argument values.
+**Autocomplete** covers both directive names and argument values. The engine
+detects the trigger, ranks the candidates, and routes ↑/↓/↵/Esc; you draw the
+list (the demo's picker is ~60 lines):
+
+```swift
+NativeTextViewWrapper(
+    text: $text,
+    configuration: config,
+    onCaretRectChange: { anchor = $0 },          // where to put the list
+    onInlinePreviewKey: handleKey,               // ↑/↓/↵/Esc → your list
+    onDirectiveCompletion: { completion = $0 },  // what to offer, or nil
+    pendingDirectiveCompletion: $pick            // commit a choice
+)
+```
+
+Value candidates come from `MarkdownDirective.valueCompletions(for:prefix:)`,
+whose default already answers anything the schema declares (closed keyword
+sets, booleans). Implement it only when the domain is dynamic or too large to
+declare. The demo's `@flag` offers every ISO region that way, matching on code
+or localised country name, with no shipped dataset.
 
 Conform to `MarkdownDirective` to add your own; a typical one is about 30
 lines, including its argument schema and HTML. `FontDirective` and
@@ -389,19 +424,6 @@ MarkdownEngine is currently **pre-1.0**. The public API may change between
 minor releases as it stabilizes. Production use is fine — pin a specific
 version (`0.x.y`) in your `Package.swift`.
 
-## Who makes it
-
-<a href="https://apps.apple.com/app/apple-store/id6745401961?pt=127809373&ct=github&mt=8">
-  <img align="right" width="96" alt="Nodes" src="media/nodes-app-icon.png" />
-</a>
-
-MarkdownEngine is the editor inside **[Nodes](https://apps.apple.com/app/apple-store/id6745401961?pt=127809373&ct=github&mt=8)**,
-a macOS app for writing, linking and exploring notes. This is not a side project
-we open-sourced and walked away from — it is the editor our own users type in
-every day, and every fix here ships in a real app first.
-
-If it is useful to you, telling someone about it is all we would ask for.
-
 ## Contributing
 
 Bug reports, ideas, and pull requests are welcome.
@@ -415,6 +437,3 @@ Bug reports, ideas, and pull requests are welcome.
 
 MarkdownEngine is released under the Apache 2.0 License. See [LICENSE](LICENSE)
 for the full text.
-
----
-Built by a small team in Munich and Zurich. Day-to-day on [Instagram](https://www.instagram.com/nodes.app).

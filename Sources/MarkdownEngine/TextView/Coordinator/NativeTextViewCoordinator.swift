@@ -34,18 +34,89 @@ public final class NativeTextViewCoordinator: NSObject, NSTextViewDelegate {
     /// budget bounds it: a document that really got shorter must not keep yanking.
     var pendingScrollRestoreDocumentId: String?
     var pendingScrollRestoreAttempts = 0
+    /// Set when a pass keeps the restore for the next one: how long it may still
+    /// fire. The pass budget is not a time bound, passes only tick when one happens.
+    var pendingScrollRestoreDeadline: Date?
     /// Per-`documentId` undo manager. AppKit reuses a single `NSTextView` across
     /// all open documents, so its built-in (view-wide) undo manager would mix
     /// files together. Keying a manager on the current document gives each file
     /// its own undo stack that survives switching away and back. Vended through
-    /// the `undoManager(for:)` delegate method; pruned alongside `scrollOffsets`.
+    /// the `undoManager(for:)` delegate method; kept for the most recent documents
+    /// (`retainUndo(for:)`).
     var undoManagers: [String: UndoManager] = [:]
-    /// Per-`documentId` content snapshot (storage form) taken on switch-away. On
-    /// switch-back a mismatch means the file was rewritten while backgrounded, so
-    /// the now-stale undo stack is dropped. Pruned alongside `undoManagers`.
-    var undoContentSnapshots: [String: String] = [:]
+    /// Documents whose undo stacks are kept, most recent last.
+    var undoRecency: [String] = []
+    /// The text each document's undo stack was recorded on, from the moment the
+    /// engine replaces the view's text from outside (a switch, a rebuild from the
+    /// binding, parking) until the stack is used again (`validateUndoBaseline`).
+    var undoBaselines: [String: String] = [:]
+    /// Where the selection was when a document was last left (a switch away,
+    /// parking), with the text it was in. Put back when that text is shown again:
+    /// a rebuild leaves the caret at the end, and the next keystroke went there.
+    /// Kept and dropped with the undo stacks.
+    var leftSelections: [String: (range: NSRange, text: String)] = [:]
+    /// The key this editor parks under (`NativeTextViewWrapper.parkingKey`).
+    var parkingKey: String?
+    /// How many documents keep their undo stacks. By recency, never by the
+    /// embedder's open tabs: a tab that switches to another file left the first
+    /// file's stack behind, and ⌘Z did nothing on the way back.
+    static let undoRetainedDocumentCount = 10
+    /// Marks `documentId`'s undo stack as just used and drops the least recent
+    /// stacks past `undoRetainedDocumentCount`.
+    func retainUndo(for documentId: String) {
+        undoRecency.removeAll { $0 == documentId }
+        undoRecency.append(documentId)
+        while undoRecency.count > Self.undoRetainedDocumentCount {
+            let evicted = undoRecency.removeFirst()
+            undoManagers[evicted]?.removeAllActions()
+            undoManagers.removeValue(forKey: evicted)
+            undoBaselines.removeValue(forKey: evicted)
+            leftSelections.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Remembers the selection of the document being left. `lastSyncedText` is
+    /// still its text here.
+    func noteSelection(for documentId: String?, in textView: NSTextView) {
+        guard let documentId else { return }
+        leftSelections[documentId] = (textView.selectedRange(), lastSyncedText)
+    }
+
+    /// The selection to put back while `documentId` is rebuilt from `text`: only
+    /// into the text it was left with. A switch's first pass can carry another
+    /// document's text and a remount's an empty buffer; those keep it for later.
+    func selectionToRestore(for documentId: String, text: String) -> NSRange? {
+        guard let left = leftSelections[documentId], left.text == text else { return nil }
+        leftSelections[documentId] = nil
+        return left.range
+    }
+
+    /// A parked editor comes back under a new SwiftUI view: its bindings still
+    /// belong to the view that was removed, and text written there is lost.
+    func rebind(text: Binding<String>, isWikiLinkActive: Binding<Bool>) {
+        _text = text
+        _isWikiLinkActive = isWikiLinkActive
+    }
+
+    /// Records the text `documentId`'s undo stack was recorded on. The first
+    /// replacement after the last edit counts; later ones keep it.
+    func noteUndoBaseline(for documentId: String?, text: String) {
+        let key = documentId ?? "__default__"
+        if undoBaselines[key] == nil { undoBaselines[key] = text }
+    }
+
+    /// Before the stack is used again (⌘Z, ⇧⌘Z, the next edit): drop it if the
+    /// text was replaced from outside since it was recorded. AppKit's undo
+    /// replays ranges, and over other text they corrupt it.
+    func validateUndoBaseline(_ textView: NSTextView) {
+        let key = documentId ?? "__default__"
+        guard let baseline = undoBaselines.removeValue(forKey: key) else { return }
+        if textView.string != baseline { undoManagers[key]?.removeAllActions() }
+    }
+
     @Binding var text: String
     @Binding var isWikiLinkActive: Bool
+    var isFocused: Binding<Bool>?
     var fontName: String
     var fontSize: CGFloat
     var configuration: MarkdownEditorConfiguration = .default {
@@ -69,6 +140,9 @@ public final class NativeTextViewCoordinator: NSObject, NSTextViewDelegate {
     var lastImageFingerprint: AnyHashable?
     var lastWikiFingerprint: AnyHashable?
     private var busObservers: [NSObjectProtocol] = []
+    /// The clip view's frame and bounds observers. A block observer stays registered
+    /// until it is removed, so an editor that is let go has to remove them (#227).
+    var viewportObservers: [NSObjectProtocol] = []
     private var registeredAppearanceObserverName: Notification.Name?
     weak var textView: NSTextView?
     /// Owns the scroll-away header (build, content refresh, collapse/expand,
@@ -84,6 +158,14 @@ public final class NativeTextViewCoordinator: NSObject, NSTextViewDelegate {
     var onBuildContextMenu: ((NSMenu, NSRange) -> NSMenu)?
     var onInlineSelectionChange: ((InlineSelectionState?) -> Void)?
     var onInlinePreviewKey: ((InlinePreviewKey) -> Bool)?
+    /// Directive autocomplete: published whenever the caret's completion
+    /// context changes, `nil` to dismiss. Detection and commit live in
+    /// `NativeTextViewCoordinator+Directives.swift`.
+    var onDirectiveCompletion: ((DirectiveCompletionContext?) -> Void)?
+    /// True while a completion context is published — the signal
+    /// `doCommandBy` uses to route ↑/↓/↵/Esc to the embedder's picker.
+    var isDirectiveCompletionActive: Bool = false
+    var lastAppliedDirectiveCompletionID: UUID?
     var onCodeBlockSelectionChange: (([CodeBlockSelection]) -> Void)?
     var didInitialFormatting: Bool = false
     /// One-shot guard so `updateCodeBlockSelection` only forces a full-document layout once per document.
@@ -97,15 +179,16 @@ public final class NativeTextViewCoordinator: NSObject, NSTextViewDelegate {
     var lastSyncedText: String
     var isProgrammaticEdit: Bool = false
     var isWritingToolsActive: Bool = false
-    var wtStartDocumentId: String?
     weak var wtChildWindow: NSWindow?
     var wtInitialChildOrigin: CGPoint?
     var wtInitialSelectionRange: NSRange?
     enum WTMode { case unknown, proofread, rewrite }
     var wtDetectedMode: WTMode = .unknown
     var wtUndoObserverTokens: [NSObjectProtocol] = []
-    var wtUndoneDuringSession: Bool = false
     var wtPostUndoSnapshot: String?
+    /// A document switch waiting for a streaming Writing Tools session to settle.
+    var deferredNodeSwitch: (() -> Void)?
+    var deferredNodeSwitchTimer: Timer?
     var lastAppliedInlineReplacementID: UUID?
     var activeTokenIndices: Set<Int> = []
     var previousActiveTokenIndices: Set<Int> = []
@@ -174,6 +257,21 @@ public final class NativeTextViewCoordinator: NSObject, NSTextViewDelegate {
     /// resetting to `theme.bodyText`, which would stomp it on any SwiftUI pass;
     /// nil = no span, use the theme.
     var resolvedCaretColor: NSColor?
+
+    private var focusReportGeneration = 0
+
+    /// Defer binding writes out of SwiftUI view updates, retaining the binding
+    /// through teardown. A newer responder transition supersedes a queued one.
+    func reportFocusChange(_ focused: Bool) {
+        focusReportGeneration &+= 1
+        let generation = focusReportGeneration
+        guard let isFocused else { return }
+        DispatchQueue.main.async { [self] in
+            guard focusReportGeneration == generation,
+                  isFocused.wrappedValue != focused else { return }
+            isFocused.wrappedValue = focused
+        }
+    }
 
     var cachedCodeBlockTokens: [(index: Int, token: MarkdownToken)] = []
     /// Dedupe key of the last emitted code-block selections — identical
@@ -435,6 +533,22 @@ public final class NativeTextViewCoordinator: NSObject, NSTextViewDelegate {
     func armScrollRestore(for documentId: String) {
         pendingScrollRestoreDocumentId = documentId
         pendingScrollRestoreAttempts = 4
+        pendingScrollRestoreDeadline = nil
+    }
+
+    /// Drops a restore that was kept for a later pass which never came. Without
+    /// it a much later, unrelated pass would scroll the reader away, and teardown
+    /// would keep refusing to save their position.
+    func dropStaleScrollRestore() {
+        guard let deadline = pendingScrollRestoreDeadline, Date() > deadline else { return }
+        pendingScrollRestoreDocumentId = nil
+        pendingScrollRestoreDeadline = nil
+    }
+
+    /// Only for an editor that is let go: a parked one keeps its observers.
+    func stopObservingViewport() {
+        viewportObservers.forEach(NotificationCenter.default.removeObserver(_:))
+        viewportObservers.removeAll()
     }
 
     func wikiLinkID(for range: NSRange) -> String? {
@@ -468,6 +582,7 @@ public final class NativeTextViewCoordinator: NSObject, NSTextViewDelegate {
     deinit {
         NotificationCenter.default.removeObserver(self)
         busObservers.forEach(NotificationCenter.default.removeObserver(_:))
+        viewportObservers.forEach(NotificationCenter.default.removeObserver(_:))
     }
 }
 
@@ -480,18 +595,11 @@ extension NSTextView {
         let containerOrigin = textContainerOrigin
         boundingRect.origin.x += containerOrigin.x
         boundingRect.origin.y += containerOrigin.y
-        // The text view sits inside a container document view, offset by the header
-        // band (y) and the reading-column centering (x), so its glyph rects
-        // (text-view-local) must be lifted into the document view's space before
-        // subtracting the scroll offset (which is in document-view space).
-        // `convert(.zero, to: doc)` covers both offsets and self-zeroes if this text
-        // view ever IS the document view.
+        // Glyph rects are text-view-local; the header band and the reading column show
+        // through the container's bounds origin, and the scroll offset is in the clip
+        // view's space — convert into it before subtracting the offset.
         if let scrollView = enclosingScrollView {
-            if let doc = scrollView.documentView, doc !== self {
-                let originInDoc = convert(CGPoint.zero, to: doc)
-                boundingRect.origin.x += originInDoc.x
-                boundingRect.origin.y += originInDoc.y
-            }
+            boundingRect = rectInClipView(boundingRect)
             let contentOffset = scrollView.contentView.bounds.origin
             boundingRect.origin.x -= contentOffset.x
             boundingRect.origin.y -= contentOffset.y

@@ -49,13 +49,19 @@ final class WideTableOverlay: NSScrollView {
     }
 
     private let tableImageView: WideTableImageView
+    private var image: NSImage
+
+    /// An image view turns its whole image into a bitmap as soon as it has one, off
+    /// screen or hidden too, so a table gets its image only near the viewport (#227).
+    /// A view drawing the image itself took a full-size backing store each (measured).
+    private(set) var isRevealed = false
 
     init(sourceID: Int, image: NSImage, ownerTextView: NativeTextView, anchorLocation: Int) {
         self.sourceID = sourceID
         self.anchorTextLocation = anchorLocation
         self.ownerTextView = ownerTextView
+        self.image = image
         self.tableImageView = WideTableImageView(frame: CGRect(origin: .zero, size: image.size))
-        tableImageView.image = image
         tableImageView.imageScaling = .scaleNone
         tableImageView.imageAlignment = .alignTopLeft
 
@@ -118,11 +124,18 @@ final class WideTableOverlay: NSScrollView {
     }
 
 
+    func reveal() {
+        guard !isRevealed else { return }
+        isRevealed = true
+        tableImageView.image = image
+    }
+
     /// Swap the rendered image after a restyle regenerated it.
     func updateImage(_ image: NSImage) {
-        if tableImageView.image !== image {
-            tableImageView.image = image
+        if self.image !== image {
+            self.image = image
             tableImageView.frame = CGRect(origin: .zero, size: image.size)
+            if isRevealed { tableImageView.image = image }
         }
     }
 
@@ -194,29 +207,15 @@ extension NativeTextView {
         }
     }
 
-    /// Cheap per-frame overlay shift when the container moves the text view
-    /// vertically (header band growing/collapsing). Breakout overlays are
-    /// SIBLINGS in the container whose frames bake in the text view's offset
-    /// at update time; non-breakout overlays are text-view subviews and move
-    /// with it automatically.
-    func shiftWideTableOverlays(byY deltaY: CGFloat) {
-        guard configuration.readingWidth != nil, !wideTableOverlays.isEmpty else { return }
-        for (_, overlay) in wideTableOverlays {
-            var f = overlay.frame
-            f.origin.y += deltaY
-            overlay.frame = f
-        }
-    }
-
     /// Cheap per-frame overlay reposition on width change (no layout) — keeps tables glued to the text during resize.
     func repositionWideTableOverlaysForWidthChange(insetDelta: CGFloat) {
         guard configuration.readingWidth != nil, !wideTableOverlays.isEmpty else { return }
-        // Overlays live in the full-width reading-column container; use its width.
-        let viewWidth = (superview ?? self).bounds.width
+        // Overlays live in the full-width reading-column container; span its visible width.
+        let hostBounds = (superview ?? self).bounds
         for (_, overlay) in wideTableOverlays {
             var f = overlay.frame
-            f.origin.x = 0
-            f.size.width = viewWidth
+            f.origin.x = hostBounds.minX
+            f.size.width = hostBounds.width
             overlay.frame = f
             overlay.leftContentInset = max(0, overlay.leftContentInset + insetDelta)
         }
@@ -241,7 +240,7 @@ extension NativeTextView {
         let breakout = configuration.readingWidth != nil
         // Breakout host: the full-width reading-column container, else the text view itself.
         let host: NSView = breakout ? (superview ?? self) : self
-        let viewWidth = host.bounds.width
+        let hostBounds = host.bounds
 
         let anchorRanges: [NSRange]
         if let knownWideTableAnchorRanges {
@@ -310,13 +309,15 @@ extension NativeTextView {
             guard !anchorRect.isEmpty else { continue }
 
             let totalHeight = (storage.attribute(.scrollableBlockTotalHeight, at: attrRange.location, effectiveRange: nil) as? CGFloat) ?? image.size.height
-            // In breakout the overlay lives in the container, so add the column's X
-            // offset and the text view's Y offset (the scroll-away header band).
-            let columnLeft = (breakout ? frame.origin.x : 0) + textContainerOrigin.x + anchorRect.minX
-            let breakoutTop = frame.origin.y + textContainerOrigin.y + anchorRect.minY
+            // In breakout the overlay lives in the container and spans its visible width,
+            // so the column's left edge is measured from the container's visible left.
+            let anchorTopLeft = NSPoint(x: textContainerOrigin.x + anchorRect.minX,
+                                        y: textContainerOrigin.y + anchorRect.minY)
+            let anchorInHost = convert(anchorTopLeft, to: host)
+            let columnLeft = breakout ? anchorInHost.x - hostBounds.minX : anchorTopLeft.x
             let overlayFrame: NSRect = breakout
-                ? NSRect(x: 0, y: breakoutTop, width: viewWidth, height: totalHeight)
-                : NSRect(x: columnLeft, y: textContainerOrigin.y + anchorRect.minY, width: containerWidth, height: totalHeight)
+                ? NSRect(x: hostBounds.minX, y: anchorInHost.y, width: hostBounds.width, height: totalHeight)
+                : NSRect(x: columnLeft, y: anchorTopLeft.y, width: containerWidth, height: totalHeight)
             // Breakout: table starts at the text column's left edge; the left margin is scrollable space.
             let leftContentInset: CGFloat = breakout ? max(0, columnLeft) : 0
 
@@ -348,6 +349,23 @@ extension NativeTextView {
             host.setNeedsDisplay(overlay.frame)
             overlay.removeFromSuperview()
             wideTableOverlays.removeValue(forKey: sourceID)
+        }
+        revealWideTablesNearViewport()
+    }
+
+    /// Reveals each wide table within a screen of the viewport. Called on every
+    /// scroll and resize of the viewport, and whenever the overlays move.
+    func revealWideTablesNearViewport() {
+        guard wideTableOverlays.values.contains(where: { !$0.isRevealed }) else { return }
+        // Only an editor that scrolls itself hears its viewport move.
+        guard configuration.heightBehavior == .scrolls, let clip = enclosingScrollView?.contentView else {
+            for overlay in wideTableOverlays.values { overlay.reveal() }
+            return
+        }
+        let near = clip.bounds.insetBy(dx: 0, dy: -clip.bounds.height)
+        for overlay in wideTableOverlays.values where !overlay.isRevealed {
+            guard let host = overlay.superview else { continue }
+            if clip.convert(overlay.frame, from: host).intersects(near) { overlay.reveal() }
         }
     }
 

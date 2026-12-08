@@ -7,7 +7,7 @@ Sources/
 ├── MarkdownEngine/                          # core target — zero deps
 │   ├── Configuration/                       # MarkdownEditorConfiguration + MarkdownEditorTheme
 │   ├── Extensions/                          # the extension seam: MarkdownExtension + bundled opt-ins
-│   ├── Directives/                          # the directive seam: @font(size: 18){…} — parsing, styling, glyphs
+│   ├── Directives/                          # the directive seam: @font(size: 18){…} — parsing, styling, glyphs, completion
 │   ├── Services/                            # 4 protocols, no-op defaults, WikiLinkService
 │   ├── Parser/                              # two-phase AST: BlockParser → InlineParser → DocumentAST (+ token projection)
 │   ├── Styling/                             # MarkdownASTStyler (AST walk) + MarkdownStyler facade for NSImage passes
@@ -21,8 +21,10 @@ Sources/
 │   │   ├── NativeTextView/                  # AppKit subclass + UX extensions (paste, drag-select, …)
 │   │   └── Coordinator/                     # NSTextViewDelegate split by concern (restyling, find, …)
 │   └── MarkdownEngine.docc/                 # DocC catalog
-├── MarkdownEngineCodeBlocks/                # opt-in SPM product — pulls in HighlighterSwift
-│   └── HighlighterSwiftBridge.swift         # SyntaxHighlighter conformance
+├── MarkdownEngineCodeBlocks/                # opt-in SPM product — bundles highlight.js
+│   ├── HighlightJSBridge.swift              # SyntaxHighlighter conformance (JavaScriptCore)
+│   ├── CodeHighlightTheme.swift             # colour per highlight.js scope
+│   └── Resources/highlight.min.js           # highlight.js 11.11.1, all languages
 └── MarkdownEngineLatex/                     # opt-in SPM product — pulls in SwiftMath
     └── SwiftMathBridge.swift                # LatexRenderer conformance
 ```
@@ -147,6 +149,31 @@ existing corpus.
 unbalanced or multi-line run — leaves the candidate literal. Nothing here can
 produce a partial construct.
 
+### Autocomplete
+
+`DirectiveCompletionScanner` answers "what is the caret completing?" — a
+directive NAME (`@fo|`) or one of its ARGUMENT VALUES (`@icon(sta|`). It cannot
+use the AST: mid-typing, `@ico` and `@icon(sta` are precisely what the parser
+REJECTS, so it is a separate, forgiving backwards scan over the current line,
+bounded to 256 characters per caret move. It reuses the parser's boundary rule,
+so it can never offer a directive the parser would refuse.
+
+The engine owns the CANDIDATES because it owns the registry — names come from
+the registered directives, values from `MarkdownDirective.valueCompletions`,
+whose default answers whatever the declared schema can (closed keyword sets,
+booleans). A directive only implements it when its domain is dynamic or too
+large to declare, which is how `@flag` offers every ISO region without shipping
+a dataset. A newly registered directive therefore appears in the picker with no
+embedder change.
+
+The engine ships **no picker UI**, exactly as for `[[wiki-links]]`: it publishes
+the context through `onDirectiveCompletion`, reports the anchor via
+`onCaretRectChange`, routes ↑/↓/↵/Esc through `onInlinePreviewKey`, and applies
+a pick pushed into `pendingDirectiveCompletion`. Detection and commit live in
+`Coordinator/NativeTextViewCoordinator+Directives.swift`; the commit path is
+deliberately separate from `applyInlineReplacement`, which runs the wiki-link
+storage/display transform.
+
 ## [`Services/`](Sources/MarkdownEngine/Services): how does the engine talk to your app?
 
 `MarkdownEditorServices.swift` declares the four service protocols. Each is
@@ -214,13 +241,16 @@ The scroll view's `documentView` is **always** `NativeTextViewContainer`, never
 the text view itself. The container stacks up to three kinds of siblings in a
 flipped coordinate space: the optional scroll-away header band at the top (a
 clipped `NSHostingView` managed by `ScrollingHeaderController`, reserved height
-mirrored into `container.headerHeight`), the `NativeTextView` at
-`y = headerHeight` (centered at a fixed width when
-`configuration.readingWidth` is set), and — in reading-column mode — the
-full-width wide-table breakout overlays. Anything that converts between
-text-view-local rects and scroll/document space must lift by the text view's
-origin inside the container (`convert(_:to:)` or `frame.origin`); see
-`viewRect(forCharacterRange:)` and the find-in-document paths for the pattern.
+mirrored into `container.headerHeight`), the `NativeTextView`, and — in
+reading-column mode — the full-width wide-table breakout overlays. The text
+view always sits at the container's origin; it shows below the header band
+(and centered at a fixed width when `configuration.readingWidth` is set)
+because the container's bounds origin is `(-columnOriginX, -headerHeight)`.
+AppKit's Writing Tools overlay assumes text-view and container coordinates are
+the same (#205). Anything that converts text-view-local rects into scroll space
+must go through `convert(_:to:)` / `rectInClipView(_:)`, never
+`textView.frame.origin` (always zero); see `viewRect(forCharacterRange:)` and
+the find-in-document paths for the pattern.
 
 Two sub-folders matter:
 

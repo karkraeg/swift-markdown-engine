@@ -506,22 +506,72 @@ public struct ImageEmbedStyle: Sendable {
     public var paragraphSpacing: CGFloat
     /// Gap between the source line and the rendered image (visibleSource mode).
     public var imageGap: CGFloat
+    /// A handle on the open image's bottom-right corner: dragging it writes the
+    /// width into the text (`![[Photo|300]]`), dragging to the column's edge or
+    /// double-clicking it takes the width out again. Nil (the default) draws none.
+    /// With a handle, the widest image stops short of the column's edge by the
+    /// grip's overhang, so the grip stays on the corner at full width.
+    public var resizeHandle: ImageResizeHandleStyle?
 
     public init(
         minimumWidth: CGFloat = 50,
         fallbackMaxWidth: CGFloat = 650,
         unreasonableMaxWidth: CGFloat = 1_000_000,
         paragraphSpacing: CGFloat = 8,
-        imageGap: CGFloat = 8
+        imageGap: CGFloat = 8,
+        resizeHandle: ImageResizeHandleStyle? = nil
     ) {
         self.minimumWidth = minimumWidth
         self.fallbackMaxWidth = fallbackMaxWidth
         self.unreasonableMaxWidth = unreasonableMaxWidth
         self.paragraphSpacing = paragraphSpacing
         self.imageGap = imageGap
+        self.resizeHandle = resizeHandle
     }
 
     public static let `default` = ImageEmbedStyle()
+
+    /// The widest an embed draws: the column, less the grip's overhang. The text
+    /// view clips at the column, so a full-width image cut its grip in half.
+    func maxWidth(in container: NSTextContainer?) -> CGFloat {
+        var width = fallbackMaxWidth
+        if let container {
+            let column = container.size.width - container.lineFragmentPadding * 2
+            if column > 0 && column < unreasonableMaxWidth { width = column }
+        }
+        return width - (resizeHandle?.reach ?? 0)
+    }
+}
+
+/// How an open image's resize handle draws: a line round the image in `color`
+/// and a round grip on its bottom-right corner, `fill` inside a `color` ring,
+/// filled with `color` while it is dragged.
+public struct ImageResizeHandleStyle: Hashable, Sendable {
+    public var color: NSColor
+    public var fill: NSColor
+    /// Diameter of the grip, in points.
+    public var diameter: CGFloat
+    /// Width of the line round the image and of the grip's ring.
+    public var lineWidth: CGFloat
+    /// Widths the drag snaps to, in points.
+    public var step: CGFloat
+
+    public init(
+        color: NSColor,
+        fill: NSColor = .white,
+        diameter: CGFloat = 12,
+        lineWidth: CGFloat = 1.5,
+        step: CGFloat = 10
+    ) {
+        self.color = color
+        self.fill = fill
+        self.diameter = diameter
+        self.lineWidth = lineWidth
+        self.step = step
+    }
+
+    /// How far the grip reaches past the image's corner.
+    var reach: CGFloat { diameter / 2 + lineWidth }
 }
 
 // MARK: - LaTeX
