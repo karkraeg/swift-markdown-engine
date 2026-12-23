@@ -33,7 +33,7 @@ extension NativeTextView {
         if let ownMarkdown = pasteboard.string(forType: MarkdownPasteboardWriter.markdownType) {
             let sanitized = sanitizePastedText(ownMarkdown)
             if !sanitized.isEmpty {
-                insertPreservingBlockquote(sanitized, storageForm: true)
+                insertPastedMarkdown(sanitized, storageForm: true)
                 return
             }
         }
@@ -50,7 +50,7 @@ extension NativeTextView {
            let markdown = HTMLToMarkdownConverter.markdown(fromHTML: html) {
             let sanitized = sanitizePastedText(markdown)
             if !sanitized.isEmpty {
-                insertPreservingBlockquote(sanitized)
+                insertPastedMarkdown(sanitized)
                 return
             }
         }
@@ -58,7 +58,7 @@ extension NativeTextView {
         if let pasted = pasteboard.string(forType: .string) {
             let sanitized = sanitizePastedText(pasted)
             if !sanitized.isEmpty {
-                insertPreservingBlockquote(sanitized)
+                insertPastedMarkdown(sanitized)
                 return
             }
         }
@@ -66,7 +66,7 @@ extension NativeTextView {
         if let fileText = textFromPastedFileURL(pasteboard: pasteboard) {
             let sanitized = sanitizePastedText(fileText)
             if !sanitized.isEmpty {
-                insertPreservingBlockquote(sanitized)
+                insertPastedMarkdown(sanitized)
                 return
             }
         }
@@ -84,13 +84,21 @@ extension NativeTextView {
         breakUndoCoalescing()
     }
 
-    /// Insert pasted text, extending the `>` prefix to every line when the
-    /// caret sits on a blockquote line — so a multi-line paste stays quoted
-    /// instead of only its first line landing after the existing marker.
+    /// Insert pasted text so it fits the line the caret is on: without a marker
+    /// that line already has (`SmartPaste`; code and raw source take the text as it is), and with
+    /// a quote's `>` on every further line instead of only the first.
     /// `storageForm`: our own copy, whose links carry their ids (`storageMarkdown`).
-    private func insertPreservingBlockquote(_ text: String, storageForm: Bool = false) {
-        let sel = selectedRange()
-        var prepared = MarkdownLists.blockquoteContinuedPaste(text, at: sel.location, in: string)
+    func insertPastedMarkdown(_ text: String, storageForm: Bool = false) {
+        var sel = selectedRange()
+        let caret = sel.location
+        var prepared = text.trimmingCharacters(in: .whitespaces)
+        let adapted = SmartPaste.adapt(text, replacing: sel, in: string, listHelpers: configuration.lists.helpersEnabled)
+        if !configuration.rawSourceMode, adapted != SmartPaste.Result(range: sel, text: prepared),
+           !MarkdownDetection.isInsideCodeBlock(location: caret, in: string, registry: configuration.extensionRegistry) {
+            sel = adapted.range
+            prepared = adapted.text
+        }
+        prepared = MarkdownLists.blockquoteContinuedPaste(prepared, at: caret, in: string)
         // A paste ENDING in a table row would park the caret inside the table,
         // keeping its raw pipe source on screen. Add a line break so the caret
         // lands on a fresh line below and the table renders immediately.
@@ -187,8 +195,8 @@ extension NativeTextView {
         return nil
     }
 
-    private func sanitizePastedText(_ s: String) -> String {
-        var out = s
+    func sanitizePastedText(_ s: String) -> String {
+        var out = s.replacingOccurrences(of: "\r\n", with: "\n")
         // Normalize pasted bullet glyphs (• ‣ ◦ ·) at line start to Markdown '- ' lists.
         if let bulletRegex = try? NSRegularExpression(pattern: #"^([ \t]*)[•‣◦·][ \t]+"#, options: [.anchorsMatchLines]) {
             let nsRange = NSRange(location: 0, length: (out as NSString).length)
@@ -198,7 +206,11 @@ extension NativeTextView {
             let nsRange = NSRange(location: 0, length: (out as NSString).length)
             out = regex.stringByReplacingMatches(in: out, range: nsRange, withTemplate: "\n\n")
         }
-        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The first line keeps its indentation, which says how a copied list nests;
+        // `insertPastedMarkdown` drops it everywhere else.
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = out.range(of: trimmed)?.lowerBound else { return "" }
+        return out[..<start].reversed().prefix { $0 == " " || $0 == "\t" }.reversed() + trimmed
     }
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
